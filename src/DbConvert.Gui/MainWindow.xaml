@@ -835,6 +835,7 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
 
             <Button x:Name="BtnLoad" Content="读取源表结构" Style="{StaticResource SoftButton}" />
@@ -844,6 +845,8 @@
                     ToolTip="连接目标库直接建表、搬数据并创建视图/过程/函数/触发器，不需要手工执行 schema.sql" />
             <Button Grid.Column="5" x:Name="BtnVerify" Content="只做校验" Style="{StaticResource GhostButton}" />
             <Button Grid.Column="6" x:Name="BtnOpenOut" Content="打开输出目录" Style="{StaticResource SoftButton}" Margin="6,0,0,0" />
+            <Button Grid.Column="7" x:Name="BtnAi" Content="AI 助手" Style="{StaticResource SoftButton}" Margin="6,0,0,0"
+                    ToolTip="诊断迁移失败、把跨库过程/函数/触发器改写成目标库 SQL；默认用本地 Ollama，可切豆包等云端" />
         </Grid>
 
         <!-- 日志 -->

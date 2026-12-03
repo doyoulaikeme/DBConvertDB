@@ -6,6 +6,13 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- AI 调用：HttpClient 在 .NET Framework 下不是默认引用 -->
+    <Reference Include="System.Net.Http" />
+    <!-- API Key 用 DPAPI 加密保存（%APPDATA%\DBConvertDB\ai.json） -->
+    <Reference Include="System.Security" />
+  </ItemGroup>
+
+  <ItemGroup>
     <PackageReference Include="System.Text.Json" Version="10.0.9" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies.net48" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>

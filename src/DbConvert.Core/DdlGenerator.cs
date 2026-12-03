@@ -605,7 +605,8 @@ namespace DbConvert
             if (reportIssue)
             {
                 _issues?.Add(r.Kind == "function" ? "函数" : "存储过程", r.Name, IssueLevel.Manual,
-                    "已抽取源码并生成改造草稿，未自动执行", "", "", "按草稿在目标库编译，逐条处理 TODO");
+                    "已抽取源码并生成改造草稿，未自动执行", r.Definition ?? "", "",
+                    "按草稿在目标库编译，逐条处理 TODO");
             }
             return sb.ToString();
         }
@@ -627,7 +628,7 @@ namespace DbConvert
             if (reportIssue)
             {
                 _issues?.Add("触发器", tr.Name, IssueLevel.Manual,
-                    "已抽取源码并生成改造草稿，未自动执行（避免搬数时触发业务规则）", "", "",
+                    "已抽取源码并生成改造草稿，未自动执行（避免搬数时触发业务规则）", tr.Definition ?? "", "",
                     "数据搬完后评审创建；注意 NEW/OLD 语法差异");
             }
             return sb.ToString();

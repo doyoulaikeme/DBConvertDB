@@ -12,6 +12,8 @@
 
 核心能力：读源库结构 → 生成目标库建表/索引/注释/默认值/生成列/CHECK/外键/视图 DDL → 分批搬数据 → 行数 + 逐行校验和核对 → 同类型库直接创建过程/函数/触发器（跨类型库生成改造草稿）→ 输出脚本、类型映射、对象问题清单、迁移报告。
 
+可选 AI 辅助：本地 Ollama 或豆包等云端模型，负责失败诊断、跨类型对象改写、类型映射复核、自然语言生成配置（见 [第 5 节](#5-ai-辅助可选) 和 [docs/AI.md](docs/AI.md)）。
+
 **运行环境：.NET Framework 4.8。** Windows 10/11 自带；Windows 7 SP1 需安装 4.8 运行时。不支持 Windows XP。
 
 ![DBConvertDB 主界面](https://cdn.jsdelivr.net/gh/doyoulaikeme/DBConvertDB@main/docs/screenshot.png)
@@ -117,6 +119,7 @@ dotnet build DBConvertDB.sln -c Debug
 | `script` | 只输出建表脚本 |
 | `migrate` | 建表 + 搬数据 + 校验 |
 | `verify` | 只核对行数与校验和 |
+| `ai` | AI 辅助：`ai test` / `diagnose` / `rewrite` / `mapping` / `config` / `ask`，见 [第 5 节](#5-ai-辅助可选) |
 
 ### 示例数据
 
@@ -145,9 +148,46 @@ mysql -uroot -p dbconvert_test < samples/demo_objects.sql
 
 迁移过程日志实时滚动，结束后弹窗给出每张表的行数汇总，报告和脚本都写在输出目录里。
 
+右下角 **AI 助手** 会带上当前的源库/目标库类型和最近一次迁移结果，用来诊断失败、改写跨库对象；默认连本机 Ollama，也可在窗口里切豆包等云端服务商。
+
 ---
 
-## 5. 配置文件
+## 5. AI 辅助（可选）
+
+引擎跑不通或需要人判断的地方，可以接大模型补位。**默认本地 Ollama**，内网可用；也可以在界面上切豆包（火山方舟）、DeepSeek 等云端服务商。不配置 AI 不影响任何迁移功能。
+
+能做的四件事：
+
+- **失败诊断**：把失败表、对象问题清单、报错一起喂进去，产出 `ai_diagnosis_*.md`（结论 / 根因 / 处理顺序 / 修复 SQL）。
+- **跨库对象改写**：把 `objects_manual_*.sql` 里 MySQL→达梦/金仓无法直译的过程、函数、触发器，逐条改写成目标库可编译的 `CREATE`，产出 `ai_rewrite_*.sql`。
+- **类型映射复核**：对 `mapping_*.csv` 里有警告的列给出 `targetType` 建议。
+- **自然语言生成配置**：一句“把 192.168.1.5 的 his 库迁到达梦”，产出可直接 `plan` 的 json。
+
+快速开始（本地）：
+
+```powershell
+ollama pull qwen2.5-coder:7b
+DbConvert.Cli ai init        # 生成 %APPDATA%\DBConvertDB\ai.json
+DbConvert.Cli ai test        # 验证连通
+
+DbConvert.Cli ai diagnose --config mysql2dm.json
+DbConvert.Cli ai rewrite  --config mysql2dm.json
+DbConvert.Cli migrate    --config mysql2dm.json --ai    # 失败后自动诊断
+```
+
+切豆包（火山方舟）：
+
+```powershell
+DbConvert.Cli ai init --ai-provider ark --ai-model ep-2024xxxxxx --ai-key 你的APIKey
+```
+
+图形界面点右下角 **AI 助手**，会自动带上当前源库/目标库和最近一次迁移的失败项。API Key 用 Windows DPAPI 加密存在本机，不进迁移配置、不进日志。
+
+完整说明（支持的 10 个服务商、模型选型与显存对照、配置字段、输出文件）见 [docs/AI.md](docs/AI.md)。
+
+---
+
+## 6. 配置文件
 
 ```json
 {
@@ -218,7 +258,7 @@ mysql -uroot -p dbconvert_test < samples/demo_objects.sql
 
 ---
 
-## 6. 各库连接要点
+## 7. 各库连接要点
 
 | 目标 | 默认端口 | 驱动 | 备注 |
 |---|---|---|---|
@@ -243,7 +283,7 @@ providers\Kdbndp.dll    ← 或子目录
 
 ---
 
-## 7. 迁移语义里最容易踩的坑
+## 8. 迁移语义里最容易踩的坑
 
 - **VARCHAR 长度**：MySQL 的 `varchar(50)` 是 50 字符，Oracle/达梦默认按字节算（utf8 一个汉字 3 字节）。默认 `varcharLengthMode=auto` 会按目标库字符语义换算，必要时用 `bytesPerChar` 调整。
 - **空串 vs NULL**：Oracle/达梦里 `''` 就是 NULL。校验时对这两类目标库会自动把空串视作 NULL，避免“看着不一样其实一样”的假报警。
@@ -255,7 +295,7 @@ providers\Kdbndp.dll    ← 或子目录
 
 ---
 
-## 8. 校验与产物
+## 9. 校验与产物
 
 每次 `plan` / `migrate` 会在 `outDir` 里生成：
 
@@ -268,7 +308,7 @@ providers\Kdbndp.dll    ← 或子目录
 
 ---
 
-## 9. 性能参考（本机实测，5 万行 6 列，含校验）
+## 10. 性能参考（本机实测，5 万行 6 列，含校验）
 
 | 场景 | 耗时 |
 |---|---|
@@ -285,7 +325,7 @@ providers\Kdbndp.dll    ← 或子目录
 
 ---
 
-## 10. 对象迁移范围与已知限制
+## 11. 对象迁移范围与已知限制
 
 ### 10.1 会尝试一比一复现的对象
 
@@ -323,7 +363,7 @@ providers\Kdbndp.dll    ← 或子目录
 
 ---
 
-## 11. 构建与发布
+## 12. 构建与发布
 
 ```powershell
 cd DBConvertDB
@@ -341,13 +381,13 @@ dotnet build DBConvertDB.sln -c Release
 
 ---
 
-## 12. 开源协议
+## 13. 开源协议
 
 本项目使用 **MIT License**，详见 [LICENSE](LICENSE)。可以自由使用、修改、分发和商业使用；请保留版权与许可声明。
 
 第三方 NuGet 依赖（MySqlConnector、Npgsql、Microsoft.Data.SqlClient、Microsoft.Data.Sqlite、Oracle.ManagedDataAccess）遵循各自的许可证；达梦 `DmProvider.dll`、金仓 `Kdbndp.dll` 等厂商驱动不随本项目分发，需要使用者自行获取并按厂商授权使用。
 
-## 13. 贡献
+## 14. 贡献
 
 欢迎提交 Issue 和 Pull Request。提交前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)：
 
@@ -368,6 +408,8 @@ git push origin feature/your-change
 DBConvertDB is a .NET Framework 4.8 database migration tool for MySQL, PostgreSQL, Oracle, SQL Server, SQLite, Dameng DM, KingbaseES, openGauss, OceanBase, TiDB, GBase 8a and HighGo. It migrates table schemas, data, views, routines and triggers, with row-count and checksum verification. It supports both direct migration and SQL-script-only mode, and ships with a WPF GUI and a CLI.
 
 Typical use cases include MySQL to Dameng/KingbaseES, Oracle to KingbaseES/openGauss, SQL Server to PostgreSQL/MySQL, and SQLite offline database migration.
+
+An optional AI assistant (local Ollama by default, or Doubao/DeepSeek and other OpenAI-compatible providers) helps with failure diagnosis, cross-dialect routine rewriting, type-mapping review and generating configs from natural language. See [docs/AI.md](docs/AI.md).
 
 
 

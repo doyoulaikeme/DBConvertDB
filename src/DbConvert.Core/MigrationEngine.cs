@@ -202,7 +202,7 @@ namespace DbConvert
                     if (sql == null)
                     {
                         sb.AppendLine("-- [需人工] " + (r.Kind == "function" ? "函数" : "过程") + "：" + r.Name + "，" + reason);
-                        sb.AppendLine(gen.BuildRoutineDraft(r, false));
+                        sb.AppendLine(gen.BuildRoutineDraft(r));
                         continue;
                     }
                     string drop = gen.BuildRoutineDrop(r, targetSchema);
@@ -233,7 +233,7 @@ namespace DbConvert
                     if (sql == null)
                     {
                         sb.AppendLine("-- [需人工] 触发器：" + tr.Name + "，" + reason);
-                        sb.AppendLine(gen.BuildTriggerDraft(tr, false));
+                        sb.AppendLine(gen.BuildTriggerDraft(tr));
                         continue;
                     }
                     string targetTable = TargetTableName(names, tr);

@@ -2,15 +2,21 @@
 using System.Collections.Generic;
 using System.Data.Common;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using DbConvert;
+using DbConvert.Ai;
 using DbConvert.Providers;
 
 internal static class Program
 {
     private static readonly Dictionary<string, string> Args = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private static readonly List<string> Flags = new List<string>();
+    private static readonly List<string> Positionals = new List<string>();
+    private static readonly CancellationTokenSource AiCts = new CancellationTokenSource();
     private static StreamWriter _logFile;
 
     private static int Main(string[] args)
@@ -20,6 +26,14 @@ internal static class Program
             Console.OutputEncoding = Encoding.UTF8;
         }
         catch { }
+
+        // Ctrl+C 时让正在进行的 AI 请求尽快结束，返回已经生成的内容
+        Console.CancelKeyPress += (s, e) =>
+        {
+            if (AiCts.IsCancellationRequested) return;
+            e.Cancel = true;
+            AiCts.Cancel();
+        };
 
         string command = "";
         for (int i = 0; i < args.Length; i++)
@@ -54,6 +68,11 @@ internal static class Program
             else if (string.IsNullOrEmpty(command))
             {
                 command = a.ToLowerInvariant();
+                Positionals.Add(command);
+            }
+            else
+            {
+                Positionals.Add(a.ToLowerInvariant());
             }
         }
 
@@ -101,6 +120,8 @@ internal static class Program
                     return Migrate(false);
                 case "verify":
                     return Migrate(true);
+                case "ai":
+                    return AiCommand();
                 default:
                     Console.Error.WriteLine("未知命令：" + command);
                     PrintHelp();
@@ -256,6 +277,7 @@ internal static class Program
         var engine = new MigrationEngine(cfg, WriteLine);
         var report = engine.Plan();
         PrintReport(report);
+        if (HasFlag("ai")) AutoDiagnose(cfg, report, engine.Issues.Items);
         return report.Success ? 0 : 1;
     }
 
@@ -325,6 +347,7 @@ internal static class Program
         var engine = new MigrationEngine(cfg, WriteLine);
         MigrationReport report = engine.Run(dryRun);
         PrintReport(report);
+        if (HasFlag("ai")) AutoDiagnose(cfg, report, engine.Issues.Items);
         return report.Success ? 0 : 1;
     }
 
@@ -433,6 +456,379 @@ internal static class Program
         try { _logFile?.WriteLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "  " + s); } catch { }
     }
 
+    // ------------------------------------------------------------------
+    // AI 辅助
+    // ------------------------------------------------------------------
+
+    private static AiSettings LoadAiSettings()
+    {
+        AiSettings s = AiSettings.Load(Get("ai-config"));
+        string provider = Get("ai-provider");
+        if (!string.IsNullOrWhiteSpace(provider)) s.ApplyPreset(provider);
+        string url = Get("ai-url");
+        if (!string.IsNullOrWhiteSpace(url)) s.BaseUrl = url.Trim();
+        string model = Get("ai-model");
+        if (!string.IsNullOrWhiteSpace(model)) s.Model = model.Trim();
+        string key = Get("ai-key");
+        if (!string.IsNullOrWhiteSpace(key)) s.ApiKey = key.Trim();
+        string timeout = Get("ai-timeout");
+        if (!string.IsNullOrEmpty(timeout) && int.TryParse(timeout, out int t) && t > 0) s.TimeoutSeconds = t;
+        return s;
+    }
+
+    private static int AiCommand()
+    {
+        string sub = Positionals.Count > 1 ? Positionals[1] : "";
+        AiSettings settings = LoadAiSettings();
+
+        switch (sub)
+        {
+            case "":
+            case "help":
+                PrintAiHelp();
+                return 0;
+            case "init":
+                return AiInit(settings);
+            case "test":
+                return AiTest(settings);
+            case "models":
+                return AiModels(settings);
+            case "ask":
+                return AiAsk(settings);
+            case "diagnose":
+                return AiDiagnose(settings);
+            case "rewrite":
+                return AiRewrite(settings);
+            case "mapping":
+                return AiMapping(settings);
+            case "config":
+                return AiConfig(settings);
+            default:
+                Console.Error.WriteLine("未知的 ai 子命令：" + sub);
+                PrintAiHelp();
+                return 2;
+        }
+    }
+
+    private static int AiInit(AiSettings settings)
+    {
+        string path = Get("ai-config");
+        settings.Save(path);
+        string target = string.IsNullOrEmpty(path) ? AiSettings.DefaultPath : Path.GetFullPath(path);
+        WriteLine("AI 配置已写入：" + target);
+        WriteLine("当前服务商：" + settings.Describe());
+        WriteLine("API Key 默认用 Windows DPAPI 加密保存在本机当前用户下，不会写进迁移配置。");
+        WriteLine("改服务商：编辑该文件的 provider 字段（ollama / lmstudio / ark / deepseek / siliconflow / dashscope / zhipu / openai / custom）。");
+        WriteLine("验证连通：DbConvert.Cli ai test");
+        return 0;
+    }
+
+    private static int AiTest(AiSettings settings)
+    {
+        using (var ai = new AiAssistant(settings, WriteLine))
+        {
+            try
+            {
+                WriteLine("服务商：" + settings.Describe());
+                WriteLine(ai.PingAsync(AiCts.Token).GetAwaiter().GetResult());
+                try
+                {
+                    var models = ai.ListModelsAsync(AiCts.Token).GetAwaiter().GetResult();
+                    if (models.Count > 0)
+                    {
+                        WriteLine("可用模型（" + models.Count + "）：" + string.Join(", ", models.Take(12)) +
+                                  (models.Count > 12 ? " ..." : ""));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    WriteLine("（模型列表获取失败，不影响使用：" + ex.Message + "）");
+                }
+                return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                WriteLine("已取消。");
+                return 130;
+            }
+            catch (AiException ex)
+            {
+                WriteLine("AI 不可用：" + ex.Message);
+                if (!string.IsNullOrEmpty(ex.Hint)) WriteLine("提示：" + ex.Hint);
+                return 1;
+            }
+        }
+    }
+
+    private static int AiModels(AiSettings settings)
+    {
+        using (var ai = new AiAssistant(settings, WriteLine))
+        {
+            try
+            {
+                var models = ai.ListModelsAsync(AiCts.Token).GetAwaiter().GetResult();
+                if (models.Count == 0)
+                {
+                    WriteLine("服务端没有返回模型列表，直接填模型名即可：" + settings.ResolveModel());
+                    return 0;
+                }
+                foreach (string m in models) WriteLine(m);
+                return 0;
+            }
+            catch (AiException ex)
+            {
+                WriteLine("获取模型列表失败：" + ex.Message);
+                if (!string.IsNullOrEmpty(ex.Hint)) WriteLine("提示：" + ex.Hint);
+                return 1;
+            }
+        }
+    }
+
+    private static int AiAsk(AiSettings settings)
+    {
+        string q = Get("q") ?? Get("question");
+        if (string.IsNullOrWhiteSpace(q)) throw new ArgumentException("缺少 --q \"你的问题\"");
+        MigrationConfig cfg = string.IsNullOrEmpty(Get("config")) ? null : LoadConfig();
+        AiMigrationContext ctx = BuildContext(cfg, null, null);
+        return AiRun(settings, "AI 问答", (ai, delta) => ai.AskAsync(q, ctx, delta, AiCts.Token));
+    }
+
+    private static int AiDiagnose(AiSettings settings)
+    {
+        MigrationConfig cfg = LoadConfig();
+        AiMigrationContext ctx;
+        if (!string.IsNullOrEmpty(Get("report")) || !string.IsNullOrEmpty(Get("issues")))
+        {
+            ctx = BuildContext(cfg, null, null);
+        }
+        else
+        {
+            WriteLine("没有指定 --report/--issues，先执行一次 plan 收集问题（不碰目标库）……");
+            var engine = new MigrationEngine(cfg, WriteLine);
+            var report = engine.Plan();
+            ctx = AiMigrationContext.From(cfg, report, engine.Issues.Items);
+        }
+        ApplyOverrides(cfg);
+        return AiRun(settings, "AI 诊断", (ai, delta) => ai.DiagnoseAsync(ctx, delta, AiCts.Token));
+    }
+
+    private static int AiRewrite(AiSettings settings)
+    {
+        MigrationConfig cfg = LoadConfig();
+        string manual = Get("manual");
+        AiMigrationContext ctx;
+        IList<ObjectIssue> issues;
+
+        if (!string.IsNullOrEmpty(manual))
+        {
+            if (!File.Exists(manual)) throw new FileNotFoundException("找不到对象草稿：" + manual);
+            issues = AiAssistant.LoadManualDrafts(manual);
+            ctx = AiMigrationContext.From(cfg, null, issues, Path.GetDirectoryName(Path.GetFullPath(manual)));
+            WriteLine("从草稿载入 " + issues.Count + " 个对象：" + Path.GetFullPath(manual));
+        }
+        else
+        {
+            WriteLine("没有指定 --manual，先执行一次 plan 收集“需人工”对象……");
+            var engine = new MigrationEngine(cfg, WriteLine);
+            var report = engine.Plan();
+            ctx = AiMigrationContext.From(cfg, report, engine.Issues.Items);
+            issues = ctx.RewriteCandidates();
+        }
+
+        if (issues.Count == 0)
+        {
+            WriteLine("没有需要 AI 改写的对象。跨类型库才会产生过程/函数/触发器草稿。");
+            return 0;
+        }
+
+        int max = 20;
+        string maxText = Get("max");
+        if (!string.IsNullOrEmpty(maxText) && int.TryParse(maxText, out int m) && m > 0) max = m;
+
+        using (var ai = new AiAssistant(settings, WriteLine))
+        {
+            try
+            {
+                WriteLine("AI 改写 " + Math.Min(max, issues.Count) + " 个对象（" + settings.Describe() + "），Ctrl+C 可中断");
+                AiRewriteOutput output = ai.RewriteObjectsAsync(ctx, issues, StreamOut, AiCts.Token, max)
+                    .GetAwaiter().GetResult();
+                Console.WriteLine();
+                WriteLine("改写 SQL：" + output.SqlPath);
+                WriteLine("改写说明：" + output.NotePath);
+                WriteLine("成功 " + output.OkCount + "/" + output.Items.Count + "。执行前请在测试库编译验证。");
+                return output.OkCount > 0 ? 0 : 1;
+            }
+            catch (OperationCanceledException)
+            {
+                Console.WriteLine();
+                WriteLine("已取消。");
+                return 130;
+            }
+            catch (AiException ex)
+            {
+                Console.WriteLine();
+                WriteLine("AI 改写失败：" + ex.Message);
+                if (!string.IsNullOrEmpty(ex.Hint)) WriteLine("提示：" + ex.Hint);
+                return 1;
+            }
+        }
+    }
+
+    private static int AiMapping(AiSettings settings)
+    {
+        MigrationConfig cfg = LoadConfig();
+        string csvPath = Get("csv");
+        if (string.IsNullOrEmpty(csvPath))
+        {
+            string dir = ReportWriter.ResolveOutDir(cfg.Options);
+            string[] files = Directory.Exists(dir) ? Directory.GetFiles(dir, "mapping_*.csv") : new string[0];
+            if (files.Length == 0) throw new FileNotFoundException("还没有 mapping_*.csv，先执行 plan，或用 --csv 指定文件");
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
+            csvPath = files[files.Length - 1];
+        }
+        string csv = File.ReadAllText(csvPath, Encoding.UTF8);
+        AiMigrationContext ctx = BuildContext(cfg, null, null);
+        WriteLine("复核映射文件：" + Path.GetFullPath(csvPath));
+        return AiRun(settings, "AI 类型映射复核", (ai, delta) => ai.SuggestMappingAsync(csv, ctx, delta, AiCts.Token));
+    }
+
+    private static int AiConfig(AiSettings settings)
+    {
+        string q = Get("q") ?? Get("question");
+        if (string.IsNullOrWhiteSpace(q)) throw new ArgumentException("缺少 --q \"把 A 库迁到 B 库的需求描述\"");
+        string outDir = Get("out");
+        return AiRun(settings, "AI 生成迁移配置", (ai, delta) => ai.GenerateConfigAsync(q, delta, AiCts.Token, outDir));
+    }
+
+    private static int AiRun(AiSettings settings, string title, Func<AiAssistant, Action<string>, Task<string>> action)
+    {
+        using (var ai = new AiAssistant(settings, WriteLine))
+        {
+            WriteLine(title + "（" + settings.Describe() + "）");
+            var sb = new StringBuilder();
+            try
+            {
+                string result = action(ai, d => { sb.Append(d); StreamOut(d); }).GetAwaiter().GetResult();
+                if (sb.Length > 0) Console.WriteLine();
+                if (sb.Length == 0 && !string.IsNullOrEmpty(result)) WriteLine(result);
+                return 0;
+            }
+            catch (OperationCanceledException)
+            {
+                if (sb.Length > 0) Console.WriteLine();
+                WriteLine("已取消。");
+                return 130;
+            }
+            catch (AiException ex)
+            {
+                if (sb.Length > 0) Console.WriteLine();
+                WriteLine("AI 调用失败：" + ex.Message);
+                if (!string.IsNullOrEmpty(ex.Hint)) WriteLine("提示：" + ex.Hint);
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                if (sb.Length > 0) Console.WriteLine();
+                WriteLine("AI 调用失败：" + ex.Message);
+                if (HasFlag("verbose")) WriteLine(ex.ToString());
+                return 1;
+            }
+        }
+    }
+
+    private static AiMigrationContext BuildContext(MigrationConfig cfg, MigrationReport report, IEnumerable<ObjectIssue> issues)
+    {
+        AiMigrationContext ctx = cfg == null
+            ? new AiMigrationContext()
+            : AiMigrationContext.From(cfg, report, issues, Get("out"));
+
+        string reportPath = Get("report");
+        if (!string.IsNullOrEmpty(reportPath) && File.Exists(reportPath))
+        {
+            ctx.ExtraText += Environment.NewLine + "迁移报告原文：" + Environment.NewLine +
+                             TruncateText(File.ReadAllText(reportPath, Encoding.UTF8), 6000);
+        }
+        string issuesPath = Get("issues");
+        if (!string.IsNullOrEmpty(issuesPath) && File.Exists(issuesPath))
+        {
+            ctx.ExtraText += Environment.NewLine + "问题清单原文：" + Environment.NewLine +
+                             TruncateText(File.ReadAllText(issuesPath, Encoding.UTF8), 4000);
+        }
+        return ctx;
+    }
+
+    private static string TruncateText(string text, int max)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        return text.Length <= max ? text : text.Substring(0, max) + Environment.NewLine + "……（已截断）";
+    }
+
+    /// <summary>迁移失败时自动跑一次 AI 诊断，失败也不影响迁移本身的退出码。</summary>
+    private static void AutoDiagnose(MigrationConfig cfg, MigrationReport report, IEnumerable<ObjectIssue> issues)
+    {
+        AiSettings settings = LoadAiSettings();
+        AiMigrationContext ctx = AiMigrationContext.From(cfg, report, issues);
+        if (report.Success && ctx.Issues.Count == 0)
+        {
+            WriteLine("迁移全部成功，跳过 AI 诊断。");
+            return;
+        }
+        WriteLine("AI 诊断（" + settings.Describe() + "），Ctrl+C 可中断……");
+        using (var ai = new AiAssistant(settings, WriteLine))
+        {
+            try
+            {
+                ai.DiagnoseAsync(ctx, StreamOut, AiCts.Token).GetAwaiter().GetResult();
+                Console.WriteLine();
+            }
+            catch (OperationCanceledException)
+            {
+                Console.WriteLine();
+                WriteLine("AI 诊断已取消。");
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine();
+                WriteLine("AI 诊断失败（不影响迁移结果）：" + ex.Message);
+            }
+        }
+    }
+
+    private static void StreamOut(string delta)
+    {
+        if (string.IsNullOrEmpty(delta)) return;
+        Console.Write(delta);
+        Console.Out.Flush();
+    }
+
+    private static void PrintAiHelp()
+    {
+        Console.WriteLine("AI 辅助（默认本地 Ollama，可切豆包等云端）：");
+        Console.WriteLine();
+        Console.WriteLine("  ai init                       生成 AI 配置模板（%APPDATA%\\DBConvertDB\\ai.json）");
+        Console.WriteLine("  ai test                       测试连通性 + 列模型");
+        Console.WriteLine("  ai models                     只列可用模型");
+        Console.WriteLine("  ai diagnose --config x.json   诊断本次迁移（可配 --report/--issues 读已有产物）");
+        Console.WriteLine("  ai rewrite  --config x.json   把跨类型“需人工”的过程/函数/触发器改写为目标库 SQL");
+        Console.WriteLine("              [--manual objects_manual_xxx.sql] [--max 20]");
+        Console.WriteLine("  ai mapping  --config x.json [--csv mapping_xxx.csv]   复核类型映射");
+        Console.WriteLine("  ai ask      --config x.json --q \"为什么视图创建失败\"     带上下文的问答");
+        Console.WriteLine("  ai config   --q \"把 192.168.1.5 的 his 库迁到达梦\" [--out 目录]   自然语言生成配置");
+        Console.WriteLine();
+        Console.WriteLine("通用参数：");
+        Console.WriteLine("  --ai-provider ollama|lmstudio|vllm|ark|deepseek|siliconflow|dashscope|zhipu|openai|custom");
+        Console.WriteLine("  --ai-url <baseUrl>   --ai-model <模型名>   --ai-key <key>   --ai-timeout <秒>");
+        Console.WriteLine("  --ai-config <file>   指定 ai.json 路径（默认 %APPDATA%\\DBConvertDB\\ai.json）");
+        Console.WriteLine();
+        Console.WriteLine("plan / migrate 加 --ai 时，失败后自动输出一份诊断报告（ai_diagnosis_*.md）。");
+        Console.WriteLine();
+        Console.WriteLine("示例：");
+        Console.WriteLine("  DbConvert.Cli ai init");
+        Console.WriteLine("  DbConvert.Cli ai test");
+        Console.WriteLine("  DbConvert.Cli ai rewrite --config mysql2dm.json");
+        Console.WriteLine("  DbConvert.Cli ai diagnose --config mysql2dm.json --ai-provider ark --ai-model ep-2024xxxx");
+    }
+
     private static void PrintHelp()
     {
         Console.WriteLine("DBConvertDB — 异种数据库 / 国产数据库迁移工具");
@@ -448,6 +844,7 @@ internal static class Program
         Console.WriteLine("  plan                          生成建表脚本 + 类型映射 CSV + 报告，不碰目标库");
         Console.WriteLine("  migrate                       建表 + 搬数据 + 校验（--config x.json [--dry-run] [--drop] [--truncate] [--resume] [--script-only]）");
         Console.WriteLine("  verify                        只做行数/校验和核对");
+        Console.WriteLine("  ai                             AI 辅助（ai test / diagnose / rewrite / mapping / ask / config）");
         Console.WriteLine();
         Console.WriteLine("常用参数：");
         Console.WriteLine("  --config <file>   迁移配置文件（JSON）");

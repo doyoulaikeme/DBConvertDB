@@ -11,6 +11,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using DbConvert;
+using DbConvert.Ai;
 using DbConvert.Providers;
 
 namespace DbConvert.Gui
@@ -40,6 +41,10 @@ namespace DbConvert.Gui
         private bool _busy;
         private bool _swappingEndpoints;
 
+        // AI 助手用：最近一次脚本/迁移的结果与对象问题清单
+        private MigrationReport _lastReport;
+        private List<ObjectIssue> _lastIssues = new List<ObjectIssue>();
+
         public MainWindow()
         {
             InitializeComponent();
@@ -53,6 +58,7 @@ namespace DbConvert.Gui
             BtnMigrate.Click += BtnMigrate_Click;
             BtnVerify.Click += BtnVerify_Click;
             BtnOpenOut.Click += BtnOpenOut_Click;
+            BtnAi.Click += BtnAi_Click;
 
             // 自绘边框的窗口不能超出工作区，否则顶部标题栏会被屏幕截掉
             MaxHeight = SystemParameters.WorkArea.Height;
@@ -455,8 +461,11 @@ namespace DbConvert.Gui
                 {
                     var engine = new MigrationEngine(cfg, AppendLog);
                     var tables = engine.DiscoverTables();
-                    return engine.GenerateFullScript(tables);
+                    string sql = engine.GenerateFullScript(tables);
+                    _lastIssues = engine.Issues.Items.ToList();
+                    return sql;
                 });
+                _lastReport = null;
                 string dir = ReportWriter.ResolveOutDir(cfg.Options);
                 string path = Path.Combine(dir, "schema_" + ReportWriter.Timestamp() + ".sql");
                 File.WriteAllText(path, script, new UTF8Encoding(true));
@@ -572,11 +581,16 @@ namespace DbConvert.Gui
             RunBusy(true, verifyOnly ? "正在校验..." : "正在迁移...");
             try
             {
+                List<ObjectIssue> issues = null;
                 var report = await Task.Run(() =>
                 {
                     var engine = new MigrationEngine(cfg, AppendLog);
-                    return engine.Run(false);
+                    var r = engine.Run(false);
+                    issues = engine.Issues.Items.ToList();
+                    return r;
                 });
+                _lastReport = report;
+                _lastIssues = issues ?? new List<ObjectIssue>();
                 SetStatus(report.Success ? "完成：全部成功" : "完成：存在失败项，请看报告");
                 var summary = new StringBuilder();
                 foreach (TableResult t in report.Tables)
@@ -589,6 +603,10 @@ namespace DbConvert.Gui
                 summary.AppendLine("表、视图、外键、过程/函数/触发器已尝试直接写入目标库；");
                 summary.AppendLine("同类型库的过程/函数/触发器直接创建；跨类型库无法安全直译的，会在 issues_*.csv 标记，并另存 objects_manual_*.sql 草稿。");
                 AppendLog(summary.ToString());
+                if (!report.Success)
+                {
+                    AppendLog("有失败项：可点“AI 助手”，失败表和对象问题会一起带进去，给出根因和修复步骤。");
+                }
                 AppDialog.Show(this, summary.ToString() + "\n报告与脚本已写入：" + ReportWriter.ResolveOutDir(cfg.Options),
                     report.Success ? "迁移完成" : "迁移完成，但有失败项",
                     report.Success ? DialogKind.Success : DialogKind.Warning);
@@ -620,6 +638,44 @@ namespace DbConvert.Gui
         }
 
         // ------------------------------------------------------------------
+        // AI 助手
+        // ------------------------------------------------------------------
+
+        private void BtnAi_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                var win = new AiAssistantWindow(BuildAiContext) { Owner = this };
+                win.Show();
+            }
+            catch (Exception ex)
+            {
+                AppendLog("打开 AI 助手失败：" + ex.Message);
+            }
+        }
+
+        /// <summary>每次调用都重新取当前界面上的库类型和最近一次结果，避免窗口里的上下文过期。</summary>
+        private AiMigrationContext BuildAiContext()
+        {
+            MigrationConfig cfg;
+            try
+            {
+                cfg = BuildConfig(false);
+            }
+            catch
+            {
+                // 还没勾选表或没填连接时，给一个只带源/目标类型的最小上下文
+                cfg = new MigrationConfig
+                {
+                    Source = BuildSource(),
+                    Target = BuildTarget(),
+                    Options = BuildOptions()
+                };
+            }
+            return AiMigrationContext.From(cfg, _lastReport, _lastIssues, ReportWriter.ResolveOutDir(cfg.Options));
+        }
+
+        // ------------------------------------------------------------------
         // UI 工具
         // ------------------------------------------------------------------
 
@@ -635,6 +691,7 @@ namespace DbConvert.Gui
             BtnTestSrc.IsEnabled = !busy;
             BtnTestDst.IsEnabled = !busy;
             BtnSwap.IsEnabled = !busy;
+            BtnAi.IsEnabled = !busy;
             if (!string.IsNullOrEmpty(status)) SetStatus(status);
         }
 
